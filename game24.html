@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ToT (Tree of Thoughts) 24点求解器</title>
+    <style>
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+            max-width: 900px;
+            margin: 0 auto;
+            padding: 20px;
+            background-color: #f5f5f5;
+            color: #333;
+        }
+        h1 { text-align: center; color: #2c3e50; }
+        .config-panel {
+            background: white;
+            padding: 20px;
+            border-radius: 8px;
+            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+            margin-bottom: 20px;
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 15px;
+        }
+        .input-group { display: flex; flex-direction: column; }
+        .input-group.full-width { grid-column: span 2; }
+        label { margin-bottom: 5px; font-weight: bold; font-size: 0.9em; }
+        input, select {
+            padding: 8px;
+            border: 1px solid #ddd;
+            border-radius: 4px;
+            font-size: 14px;
+        }
+        button {
+            grid-column: span 2;
+            padding: 12px;
+            background-color: #3498db;
+            color: white;
+            border: none;
+            border-radius: 4px;
+            font-size: 16px;
+            cursor: pointer;
+            transition: background 0.2s;
+        }
+        button:hover { background-color: #2980b9; }
+        button:disabled { background-color: #bdc3c7; cursor: not-allowed; }
+        
+        #log-container {
+            background: #1e1e1e;
+            color: #d4d4d4;
+            padding: 15px;
+            border-radius: 8px;
+            height: 500px;
+            overflow-y: auto;
+            font-family: "Consolas", "Monaco", monospace;
+            font-size: 13px;
+            line-height: 1.5;
+            white-space: pre-wrap;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.2);
+        }
+        .log-success { color: #4caf50; font-weight: bold; }
+        .log-error { color: #ff5252; }
+        .log-info { color: #64b5f6; }
+        .log-step { color: #e0e0e0; border-left: 2px solid #555; padding-left: 10px; margin: 5px 0; }
+    </style>
+</head>
+<body>
+
+    <h1>🧠 ToT 24点求解器 (JS版)</h1>
+
+    <div class="config-panel">
+        <div class="input-group">
+            <label>API Key</label>
+            <input type="password" id="apiKey" value="ms-f0dd261f-baa0-49db-b1fd-a86bf0679073">
+        </div>
+        <div class="input-group">
+            <label>Base URL (可选)</label>
+            <input type="text" id="baseUrl" placeholder="https://api.openai.com/v1" value="https://api-inference.modelscope.cn/v1">
+        </div>
+        <div class="input-group">
+            <label>模型名称</label>
+            <input type="text" id="modelName" value="deepseek-ai/DeepSeek-V3.2" placeholder="">
+        </div>
+        <div class="input-group">
+            <label>输入数字 (空格分隔)</label>
+            <input type="text" id="numbersInput" value="4 9 10 13" placeholder="例如: 4 9 10 13">
+        </div>
+        <button id="solveBtn" onclick="startSolving()">开始思考与求解</button>
+        <button onclick="clearCache()" style="background-color: #95a5a6; margin-top: -10px;">清除本地缓存</button>
+    </div>
+
+    <div id="log-container">等待开始...</div>
+
+<script>
+/**
+ * 模拟简单的 LLM 客户端，替代 @langchain/openai
+ * 直接使用 fetch 调用 OpenAI 兼容接口
+ */
+class SimpleLLM {
+    constructor(config) {
+        this.apiKey = config.apiKey;
+        this.baseURL = config.baseURL.replace(/\/$/, ""); // 移除末尾斜杠
+        this.modelName = config.modelName;
+        this.temperature = config.temperature || 0;
+    }
+
+    async invoke(promptText) {
+        try {
+            const response = await fetch(`${this.baseURL}/chat/completions`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    "Authorization": `Bearer ${this.apiKey}`
+                },
+                body: JSON.stringify({
+                    model: this.modelName,
+                    messages: [{ role: "user", content: promptText }],
+                    temperature: this.temperature
+                })
+            });
+
+            if (!response.ok) {
+                const errorData = await response.json();
+                throw new Error(errorData.error?.message || `HTTP Error: ${response.status}`);
+            }
+
+            const data = await response.json();
+            return { content: data.choices[0].message.content };
+        } catch (error) {
+            console.error("LLM Call Failed:", error);
+            throw error;
+        }
+    }
+}
+
+/**
+ * 缓存类，使用 localStorage 替代文件系统
+ */
+class EvaluationCache {
+    constructor() {
+        this.cacheKey = "game24_evaluation_cache";
+        this.cache = new Map();
+    }
+
+    load() {
+        const saved = localStorage.getItem(this.cacheKey);
+        if (saved) {
+            try {
+                const entries = JSON.parse(saved);
+                this.cache = new Map(entries);
+                logger.log("已加载本地缓存", "info");
+            } catch (e) {
+                console.error("缓存解析失败", e);
+                this.cache = new Map();
+            }
+        }
+    }
+
+    generateKey(numbers) {
+        return Array.from(numbers).sort((a, b) => a - b).join(",");
+    }
+
+    get(numbers) {
+        return this.cache.get(this.generateKey(numbers));
+    }
+
+    set(numbers, result) {
+        this.cache.set(this.generateKey(numbers), result);
+        this.save();
+    }
+
+    save() {
+        const entries = Array.from(this.cache.entries());
+        localStorage.setItem(this.cacheKey, JSON.stringify(entries));
+    }
+
+    clear() {
+        localStorage.removeItem(this.cacheKey);
+        this.cache = new Map();
+        logger.log("缓存已清空", "info");
+    }
+}
+
+/**
+ * 日志工具
+ */
+const logger = {
+    container: document.getElementById('log-container'),
+    clear: () => {
+        logger.container.innerHTML = '';
+    },
+    log: (msg, type = 'normal') => {
+        const div = document.createElement('div');
+        div.textContent = msg;
+        if (type === 'success') div.className = 'log-success';
+        if (type === 'error') div.className = 'log-error';
+        if (type === 'info') div.className = 'log-info';
+        if (type === 'step') div.className = 'log-step';
+        logger.container.appendChild(div);
+        logger.container.scrollTop = logger.container.scrollHeight;
+    },
+    // 用于模拟打字机效果或思考停顿
+    sleep: (ms) => new Promise(r => setTimeout(r, ms))
+};
+
+/**
+ * Prompts - 已转为中文
+ */
+const Prompts = {
+    // 产生想法 Prompt
+    propose: (input) => `
+给定4个数字，请提出通往24点的下一步可能的运算步骤。
+每一步的输出格式必须严格如下：
+<序号>. <运算式> = <结果> (剩余: <剩余数字>)
+
+示例：
+输入: 2 8 8 14
+可能的步骤:
+
+1. 2 + 8 = 10 (剩余: 8 10 14)
+2. 8 / 2 = 4 (剩余: 4 8 14)
+3. 14 + 2 = 16 (剩余: 8 8 16)
+4. 2 * 8 = 16 (剩余: 8 14 16)
+5. 8 - 2 = 6 (剩余: 6 8 14)
+6. 14 - 8 = 6 (剩余: 2 6 8)
+7. 14 / 2 = 7 (剩余: 7 8 8)
+8. 14 - 2 = 12 (剩余: 8 8 12)
+
+输入: ${input}
+可能的步骤:
+`,
+
+    // 评估想法 Prompt
+    evaluate: (input) => `
+评估当前的数字组合是否有可能通过基本的四则运算(+ - * /)得到 24。
+每个数字必须且只能使用一次。
+请返回以下三个结果之一：
+bingo - 已经得到24
+likely - 当前无法得到24，但数字在合理范围内，有可能通过后续计算得到
+impossible - 即使通过后续计算也无法得到24（例如数字都太大或太小，或者无法整除等）
+
+示例：
+
+10 14
+10 + 14 = 24
+bingo
+
+11 12
+11 + 12 = 23
+12 - 11 = 1
+11 * 12 = 132
+11 / 12 = 0.91
+impossible
+
+4 4 10
+4 + 4 + 10 = 8 + 10 = 18
+4 * 10 - 4 = 40 - 4 = 36
+(10 - 4) * 4 = 6 * 4 = 24
+bingo
+
+5 7 8
+5 + 7 + 8 = 12 + 8 = 20
+(8 - 5) * 7 = 3 * 7 = 21
+现在无法得到24，但有机会
+likely
+
+12 4 6
+4 * 6 = 24
+得到了24，但是12没有被使用
+impossible
+
+10 10 11
+10 + 10 + 11 = 31
+(11 - 10) * 10 = 10
+数字都太大了
+impossible
+
+1 3 3
+1 * 3 * 3 = 9
+(1 + 3) * 3 = 12
+数字都太小了
+impossible
+
+${input}
+`
+};
+
+/**
+ * 核心求解逻辑类
+ */
+class Game24Solver {
+    constructor(apiKey, baseUrl, modelName) {
+        this.llm = new SimpleLLM({
+            apiKey: apiKey,
+            baseURL: baseUrl,
+            modelName: modelName,
+            temperature: 0.7 // 为了增加多样性稍微调高一点，或者保持0
+        });
+        this.cache = new EvaluationCache();
+        this.cache.load();
+    }
+
+    async solve(numbers) {
+        logger.log(`\n🚀 开始求解 24 点：${numbers.join(" ")}`, "info");
+        
+        const queue = [{
+            numbers: numbers,
+            steps: [],
+        }];
+        const visited = new Set();
+
+        // 广度优先搜索 (BFS)
+        while (queue.length > 0) {
+            // 取出队列第一个
+            const current = queue.shift();
+            const numbersKey = current.numbers.sort((a,b)=>a-b).join(",");
+
+            if (visited.has(numbersKey)) {
+                // logger.log(`跳过重复组合：${numbersKey}`);
+                continue;
+            }
+            visited.add(numbersKey);
+
+            logger.log(`\n💡 当前思考节点：${current.numbers.join(" ")}`);
+            if (current.steps.length > 0) {
+                logger.log(`   已执行路径：${current.steps.join(" -> ")}`, "step");
+            }
+
+            // 1. 评估阶段 (如果只剩2-3个数字)
+            if (current.numbers.length <= 3) {
+                // logger.log("   🤔 正在评估可行性...");
+                await logger.sleep(50); // 稍微暂停模拟思考
+
+                // 检查缓存
+                let reason = this.cache.get(current.numbers);
+                
+                if (!reason) {
+                    try {
+                        const prompt = Prompts.evaluate(current.numbers.join(" "));
+                        const evaluation = await this.llm.invoke(prompt);
+                        reason = evaluation.content;
+                        this.cache.set(current.numbers, reason);
+                    } catch (err) {
+                        logger.log(`   ❌ API 调用失败: ${err.message}`, "error");
+                        return; // 终止
+                    }
+                }
+
+                logger.log(`   📋 评估结果：${reason.replace(/\n/g, ' / ')}`, "step");
+
+                if (reason.toUpperCase().includes("BINGO")) {
+                    log("🎉😄 找到确定解法！", "success");
+                    
+                    // --- 修改开始：优化展示格式，去掉“最终数字” ---
+                    log("📝 解题步骤如下：", "success");
+                    current.steps.forEach((step, index) => {
+                        log(`   第 ${index + 1} 步: ${step}`, "success");
+                    });
+                    // --- 修改结束 ---
+
+                    return {
+                        success: true,
+                        steps: current.steps,
+                        reason,
+                        final: current.numbers,
+                    };
+                }
+
+                if (reason.toLowerCase().includes("impossible")) {
+                    logger.log("   🚫 该分支无法得到24，剪枝跳过。", "info");
+                    continue;
+                }
+            }
+
+            // 2. 生成下一步 (Propose)
+            if (current.numbers.length > 1) { // 必须至少有2个数字才能运算
+                logger.log("   🔍 寻找下一步可能的运算...");
+                try {
+                    const prompt = Prompts.propose(current.numbers.join(" "));
+                    const proposalRes = await this.llm.invoke(prompt);
+                    const nextSteps = this.parseProposals(proposalRes.content);
+                    
+                    logger.log(`   ✨ 模型提出了 ${nextSteps.length} 个可能的想法`);
+
+                    for (const step of nextSteps) {
+                        queue.push({
+                            numbers: step.remaining,
+                            steps: [...current.steps, step.operation],
+                        });
+                    }
+                } catch (err) {
+                    logger.log(`   ❌ API 调用失败 (Propose): ${err.message}`, "error");
+                    return;
+                }
+            } else {
+                 // 只剩1个数字且不是24
+                 if (current.numbers[0] === 24) {
+                     logger.log("\n🎉😄 找到解法 (自然结束)！", "success");
+                     return { success: true, steps: current.steps };
+                 }
+            }
+        }
+
+        logger.log("\n🏁 搜索完毕，未找到解法。", "error");
+        return { success: false, message: "No solution found" };
+    }
+
+    parseProposals(proposalText) {
+        const steps = [];
+        const lines = proposalText.split("\n");
+
+        for (const line of lines) {
+            // 匹配格式: "1. 2 + 8 = 10 (剩余: 8 10 14)"
+            // 兼容中文冒号和英文冒号，兼容 "left" 或 "剩余"
+            const regex = /^\d+\.\s*([\d\s+\-*/()]+?)\s*=\s*(\d+)\s*\((?:剩余|left)[:：]\s*([\d\s]+)\)/i;
+            const match = line.match(regex);
+
+            if (match) {
+                steps.push({
+                    operation: match[1].trim(),
+                    result: parseInt(match[2]),
+                    remaining: match[3]
+                        .trim()
+                        .split(/\s+/)
+                        .map((n) => parseInt(n)),
+                });
+            }
+        }
+        return steps;
+    }
+}
+
+// 全局变量
+let solver;
+
+// 页面交互函数
+async function startSolving() {
+    const apiKey = document.getElementById('apiKey').value.trim();
+    const baseUrl = document.getElementById('baseUrl').value.trim();
+    const modelName = document.getElementById('modelName').value.trim();
+    const numbersStr = document.getElementById('numbersInput').value.trim();
+
+    if (!apiKey) {
+        alert("请输入 API Key");
+        return;
+    }
+
+    const numbers = numbersStr.split(/\s+/).map(n => parseInt(n));
+    if (numbers.length !== 4 || numbers.some(isNaN)) {
+        alert("请输入4个有效的数字，用空格分隔");
+        return;
+    }
+
+    // 禁用按钮
+    const btn = document.getElementById('solveBtn');
+    btn.disabled = true;
+    btn.textContent = "正在思考中...";
+    logger.clear();
+
+    try {
+        solver = new Game24Solver(apiKey, baseUrl, modelName);
+        await solver.solve(numbers);
+    } catch (e) {
+        logger.log(`运行时错误: ${e.message}`, "error");
+    } finally {
+        btn.disabled = false;
+        btn.textContent = "开始思考与求解";
+    }
+}
+
+function clearCache() {
+    const cache = new EvaluationCache();
+    cache.clear();
+    alert("缓存已清空");
+}
+
+</script>
+</body>
+</html>
